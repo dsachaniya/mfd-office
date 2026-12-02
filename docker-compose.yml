@@ -1,0 +1,14 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: mfd-office-db
+    environment:
+      POSTGRES_USER: mfd
+      POSTGRES_PASSWORD: mfd
+      POSTGRES_DB: mfd_office
+    ports:
+      - "5443:5432"
+    volumes:
+      - mfd_office_db:/var/lib/postgresql/data
+volumes:
+  mfd_office_db:
