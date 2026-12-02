@@ -1,0 +1,6 @@
+# secrets and local backups never go into git
+.env
+.env.*
+!env.prod.example
+backups/
+backup/keys/

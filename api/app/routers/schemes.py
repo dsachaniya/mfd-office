@@ -29,7 +29,7 @@ def search(
         query = query.where(Scheme.category == category)
     if amc_id:
         query = query.where(Scheme.amc_id == amc_id)
-    if plan:
+    if plan and plan != "any":
         query = query.where(Scheme.plan == plan)
     if option:
         query = query.where(Scheme.option == option)

@@ -25,6 +25,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from .crypto_fields import AccountCipher, PanCipher
 from .db import Base
 
 Money = Numeric(18, 2)
@@ -46,12 +47,20 @@ class Firm(Base):
     __tablename__ = "firms"
     id: Mapped[int] = pk()
     name: Mapped[str] = mapped_column(String(160))
+    # white-label: investors sign in at /p/<slug> and see this firm's name, logo and colour
+    slug: Mapped[str | None] = mapped_column(String(40), unique=True)
+    logo: Mapped[str | None] = mapped_column(Text)  # small image as a data: URL
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    status: Mapped[str] = mapped_column(String(16), default="active", server_default="active")  # pending_review | active | suspended | closing
     tagline: Mapped[str | None] = mapped_column(String(200))
     brand_color: Mapped[str] = mapped_column(String(9), default="#0f766e")
     contact_email: Mapped[str | None] = mapped_column(String(160))
     phone: Mapped[str | None] = mapped_column(String(30))
     address: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # closing: requested by the partner, read-only until delete_after, then hard-deleted (data lifecycle)
+    closing_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delete_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     arns: Mapped[list[Arn]] = relationship(back_populates="firm", cascade="all, delete-orphan")
 
@@ -65,6 +74,7 @@ class Arn(Base):
     holder_name: Mapped[str] = mapped_column(String(160))
     euin: Mapped[str | None] = mapped_column(String(20))
     valid_till: Mapped[date | None] = mapped_column(Date)
+    euin_valid_till: Mapped[date | None] = mapped_column(Date)  # EUIN expiry; alerts warn before it
     is_primary: Mapped[bool] = mapped_column(Boolean, default=False)
 
     firm: Mapped[Firm] = relationship(back_populates="arns")
@@ -73,14 +83,18 @@ class Arn(Base):
 class User(Base):
     __tablename__ = "users"
     id: Mapped[int] = pk()
-    firm_id: Mapped[int] = fk("firms.id")
+    # NULL only for the platform owner (role "owner"), who belongs to no firm
+    firm_id: Mapped[int | None] = mapped_column(ForeignKey("firms.id", ondelete="CASCADE"), index=True)
     email: Mapped[str] = mapped_column(String(200), unique=True)
     name: Mapped[str] = mapped_column(String(160))
     password_hash: Mapped[str] = mapped_column(String(200))
-    role: Mapped[str] = mapped_column(String(12))  # partner | staff | client
+    role: Mapped[str] = mapped_column(String(12))  # owner | partner | staff | rm | subbroker | client
     client_id: Mapped[int | None] = mapped_column(ForeignKey("clients.id", ondelete="CASCADE"))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     last_login: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # bumped to end every session at once (password change, "sign out everywhere", owner reset)
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # set by the verify link
 
 
 # ---------------------------------------------------------------- clients
@@ -102,13 +116,16 @@ class Client(Base):
     family_id: Mapped[int | None] = mapped_column(ForeignKey("families.id", ondelete="SET NULL"), index=True)
     arn_id: Mapped[int | None] = mapped_column(ForeignKey("arns.id", ondelete="SET NULL"), index=True)
     name: Mapped[str] = mapped_column(String(160))
-    pan: Mapped[str | None] = mapped_column(String(10))
+    pan: Mapped[str | None] = mapped_column(PanCipher(10))  # AES-SIV: exact matches work, LIKE does not
     email: Mapped[str | None] = mapped_column(String(200))
     mobile: Mapped[str | None] = mapped_column(String(20))
     dob: Mapped[date | None] = mapped_column(Date)
     anniversary: Mapped[date | None] = mapped_column(Date)
     address: Mapped[str | None] = mapped_column(Text)
     city: Mapped[str | None] = mapped_column(String(80))
+    state: Mapped[str | None] = mapped_column(String(80))
+    pincode: Mapped[str | None] = mapped_column(String(10))
+    country: Mapped[str | None] = mapped_column(String(60))
     occupation: Mapped[str | None] = mapped_column(String(80))
     tax_status: Mapped[str] = mapped_column(String(30), default="Individual")
     risk_profile: Mapped[str | None] = mapped_column(String(30))  # Conservative … Aggressive
@@ -119,6 +136,10 @@ class Client(Base):
     nse_status: Mapped[str] = mapped_column(String(12), default="none")
     nse_iin: Mapped[str | None] = mapped_column(String(20))
     is_family_head: Mapped[bool] = mapped_column(Boolean, default=False)
+    # a minor's own record, linked to the guardian whose PAN the folio carries
+    guardian_client_id: Mapped[int | None] = mapped_column(ForeignKey("clients.id", ondelete="SET NULL"), index=True)
+    # profile fields the office has edited; RTA master imports never overwrite them
+    locked_fields: Mapped[list | None] = mapped_column(JSON)
     notes: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -132,7 +153,7 @@ class BankAccount(Base):
     id: Mapped[int] = pk()
     client_id: Mapped[int] = fk("clients.id")
     bank_name: Mapped[str] = mapped_column(String(120))
-    account_no: Mapped[str] = mapped_column(String(30))
+    account_no: Mapped[str] = mapped_column(AccountCipher(30))  # encrypted, last four in clear
     ifsc: Mapped[str] = mapped_column(String(11))
     account_type: Mapped[str] = mapped_column(String(12), default="Savings")
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -164,6 +185,7 @@ class OtherAsset(Base):
     kind: Mapped[str] = mapped_column(String(10))  # asset | liability
     category: Mapped[str] = mapped_column(String(40))  # Fixed deposit, Equity, Gold, Property, PPF/EPF, Insurance, Loan …
     name: Mapped[str] = mapped_column(String(160))
+    platform: Mapped[str | None] = mapped_column(String(80))  # where it is held: a bank, a broker, an app
     value: Mapped[Decimal] = mapped_column(Money)
     as_on: Mapped[date] = mapped_column(Date)
 
@@ -216,6 +238,8 @@ class NavHistory(Base):
 class SchemeHolding(Base):
     __tablename__ = "scheme_holdings"
     id: Mapped[int] = pk()
+    # each firm uploads its own; NULL would be rows from a shared data feed
+    firm_id: Mapped[int | None] = mapped_column(ForeignKey("firms.id", ondelete="CASCADE"), index=True)
     scheme_id: Mapped[int] = fk("schemes.id")
     name: Mapped[str] = mapped_column(String(160))
     sector: Mapped[str | None] = mapped_column(String(80))
@@ -233,6 +257,11 @@ class Folio(Base):
     arn_id: Mapped[int | None] = mapped_column(ForeignKey("arns.id", ondelete="SET NULL"), index=True)
     folio_no: Mapped[str] = mapped_column(String(30))
     holding_mode: Mapped[str] = mapped_column(String(20), default="Single")
+    # "agent": bought through this firm (it is the firm's business).
+    # "external": the investor holds it elsewhere and added it to see the whole picture.
+    held_via: Mapped[str] = mapped_column(String(8), default="agent", server_default="agent", index=True)
+    platform: Mapped[str | None] = mapped_column(String(80))  # for external folios: Direct with AMC, an app, another distributor
+    broker_code: Mapped[str | None] = mapped_column(String(30))  # ARN / RIA code printed on the statement
 
     client: Mapped[Client] = relationship()
     amc: Mapped[Amc] = relationship()
@@ -260,12 +289,20 @@ class Transaction(Base):
     amount: Mapped[Decimal] = mapped_column(Money)
     units: Mapped[Decimal] = mapped_column(Units)
     nav: Mapped[Decimal] = mapped_column(Nav)
-    source: Mapped[str] = mapped_column(String(8), default="manual")  # rta | online | manual
+    source: Mapped[str] = mapped_column(String(8), default="manual")  # rta | online | manual | cas
     rta_ref: Mapped[str | None] = mapped_column(String(60))  # RTA's own transaction number, for dedupe
     upload_id: Mapped[int | None] = mapped_column(ForeignKey("rta_uploads.id", ondelete="SET NULL"))
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id", ondelete="SET NULL"))
+    raw_type: Mapped[str | None] = mapped_column(String(40))  # the registrar's own type code, e.g. CAMS TRXNTYPE "SIN"
+    rta_status: Mapped[str | None] = mapped_column(String(20))  # ok | reversed | reversal | replaced (see services/rta/transactions.live)
+    reversed_by_id: Mapped[int | None] = mapped_column(ForeignKey("transactions.id", ondelete="SET NULL"))
+    locked: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")  # a manual correction: imports leave it alone
+    euin: Mapped[str | None] = mapped_column(String(20))
+    euin_declined: Mapped[bool | None] = mapped_column(Boolean)  # the investor signed the execution-only declaration
+    sub_broker_code: Mapped[str | None] = mapped_column(String(30))
+    stamp_duty: Mapped[Decimal | None] = mapped_column(Money)
 
-    client: Mapped[Client] = relationship()
+    client: Mapped[Client] = relationship(foreign_keys=[client_id])
     folio: Mapped[Folio] = relationship()
     scheme: Mapped[Scheme] = relationship()
 
@@ -274,6 +311,7 @@ class Sip(Base):
     """A systematic instruction: SIP, STP or SWP."""
 
     __tablename__ = "sips"
+    __table_args__ = (UniqueConstraint("firm_id", "rta_ref"),)
     id: Mapped[int] = pk()
     firm_id: Mapped[int] = fk("firms.id")
     client_id: Mapped[int] = fk("clients.id")
@@ -289,6 +327,12 @@ class Sip(Base):
     status: Mapped[str] = mapped_column(String(10), default="active")  # active | paused | ceased
     mandate_id: Mapped[int | None] = mapped_column(ForeignKey("mandates.id", ondelete="SET NULL"))
     platform: Mapped[str | None] = mapped_column(String(4))  # BSE | NSE | None (registered with the AMC)
+    rta_ref: Mapped[str | None] = mapped_column(String(60))  # registrar's SIP registration number
+    registered_on: Mapped[date | None] = mapped_column(Date)
+    ceased_on: Mapped[date | None] = mapped_column(Date)
+    ceased_reason: Mapped[str | None] = mapped_column(String(200))
+    source: Mapped[str] = mapped_column(String(12), default="manual", server_default="manual")  # manual | rta | cas
+    bank_last4: Mapped[str | None] = mapped_column(String(4))
 
     client: Mapped[Client] = relationship()
     scheme: Mapped[Scheme] = relationship(foreign_keys=[scheme_id])
@@ -394,6 +438,8 @@ class Brokerage(Base):
     kind: Mapped[str] = mapped_column(String(10), default="trail")  # trail | upfront
     aum: Mapped[Decimal | None] = mapped_column(Money)
     amount: Mapped[Decimal] = mapped_column(Money)
+    source: Mapped[str] = mapped_column(String(10), default="seed", server_default="seed")  # seed | import
+    batch_id: Mapped[int | None] = mapped_column(ForeignKey("brokerage_batches.id", ondelete="SET NULL"), index=True)
 
 
 # ---------------------------------------------------------------- engagement
@@ -466,9 +512,35 @@ class Message(Base):
 class News(Base):
     __tablename__ = "news"
     id: Mapped[int] = pk()
+    # NULL = shipped with the product (every firm reads it, none can change it)
+    firm_id: Mapped[int | None] = mapped_column(ForeignKey("firms.id", ondelete="CASCADE"), index=True)
     title: Mapped[str] = mapped_column(String(300))
     source: Mapped[str | None] = mapped_column(String(120))
     url: Mapped[str | None] = mapped_column(String(500))
     summary: Mapped[str | None] = mapped_column(Text)
     category: Mapped[str] = mapped_column(String(20), default="market")  # market | insight
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PortfolioSync(Base):
+    """One "fetch my portfolio with an OTP" request. The OTP itself is never stored:
+    the provider sends it and checks it."""
+
+    __tablename__ = "portfolio_syncs"
+    id: Mapped[int] = pk()
+    firm_id: Mapped[int] = fk("firms.id")
+    client_id: Mapped[int] = fk("clients.id")
+    requested_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    provider: Mapped[str] = mapped_column(String(20))  # mock | mfcentral | aa
+    provider_ref: Mapped[str | None] = mapped_column(String(120))
+    sent_to: Mapped[str] = mapped_column(String(80))  # masked mobile or email
+    status: Mapped[str] = mapped_column(String(12), default="otp_sent")  # otp_sent | done | failed | expired
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    result: Mapped[dict | None] = mapped_column(JSON)  # import counts, or the error shown
+
+
+# tables added by feature packages (api/app/model_parts/<package>.py)
+from . import model_parts  # noqa: E402,F401

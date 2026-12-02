@@ -5,6 +5,16 @@ from app.main import app
 
 def test_needs_sign_in():
     assert TestClient(app).get("/api/dashboard").status_code == 401
+    from app.security import COOKIE
+
+    forged = TestClient(app)
+    forged.cookies.set(COOKIE, "not-a-token")
+    assert forged.get("/api/dashboard").status_code == 401
+
+
+def test_me_says_whether_two_step_is_on(partner):
+    me = partner.get("/api/auth/me").json()
+    assert set(me["two_step"]) == {"on", "required"}
 
 
 def test_dashboard_and_clients(partner):

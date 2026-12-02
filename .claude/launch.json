@@ -1,7 +1,31 @@
 {
   "version": "0.0.1",
   "configurations": [
-    { "name": "api", "runtimeExecutable": "sh", "runtimeArgs": ["-c", "cd api && .venv/bin/uvicorn app.main:app --reload --port 8020"], "port": 8020 },
-    { "name": "web", "runtimeExecutable": "sh", "runtimeArgs": ["-c", "cd web && npx next dev -p 3020"], "port": 3020 }
+    {
+      "name": "api",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": [
+        "-c",
+        "cd api && .venv/bin/uvicorn app.main:app --reload --port 8020"
+      ],
+      "port": 8020
+    },
+    {
+      "name": "web",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": [
+        "-c",
+        "cd web && npx next dev -p 3020"
+      ],
+      "port": 3020
+    },
+    {
+      "name": "worker",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": [
+        "-c",
+        "cd api && .venv/bin/python -m app.jobs.worker --concurrency 2"
+      ]
+    }
   ]
 }

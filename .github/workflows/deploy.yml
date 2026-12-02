@@ -1,0 +1,132 @@
+name: Release images
+
+# A tag like v1.4.0 builds the API, web and backup images and pushes them to Amazon ECR in Mumbai
+# (ap-south-1). Rolling them out stays a deliberate step: deploy/README.md "Deploy" (migrate first,
+# then API and worker, then web).
+#
+# Repository settings this needs (no keys are stored in GitHub):
+#   secrets.AWS_RELEASE_ROLE_ARN   an IAM role GitHub may assume through OIDC, allowed to push to
+#                                  the three ECR repositories below and nothing else
+#   vars.ECR_API_REPOSITORY        default mfd-office-api
+#   vars.ECR_WEB_REPOSITORY        default mfd-office-web
+#   vars.ECR_BACKUP_REPOSITORY     default mfd-office-backup
+#   vars.WEB_SITE_URL              the public https address, e.g. https://app.example.in (robots.txt,
+#                                  sitemap.xml); baked into the web build
+#   vars.WEB_SENTRY_DSN            optional: browser error reporting (empty leaves it off)
+#   vars.WEB_SENTRY_ENVIRONMENT    optional, default production; the release is the tag
+#   vars.WEB_SENTRY_TRACES_SAMPLE_RATE  optional, default 0
+#   vars.WEB_EMBED_FRAME_ANCESTORS, vars.WEB_CSP_REPORT_URI, vars.WEB_CSP_CONNECT_EXTRA (optional, baked into the web build)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag or commit to build"
+        required: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write  # OIDC to AWS
+
+env:
+  AWS_REGION: ap-south-1
+
+jobs:
+  images:
+    name: Build and push images
+    runs-on: ubuntu-latest
+    environment: production  # add required reviewers to this environment to gate releases
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+
+      - name: version
+        id: version
+        run: |
+          ref="${{ github.event.inputs.ref || github.ref_name }}"
+          echo "version=${ref#refs/tags/}" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: web settings are present
+        env:
+          SITE_URL: ${{ vars.WEB_SITE_URL }}
+        run: |
+          case "$SITE_URL" in
+            https://*) ;;
+            *) echo "::error::Set the repository variable WEB_SITE_URL to the public https address (e.g. https://app.example.in)"; exit 1 ;;
+          esac
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_RELEASE_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: api image
+        uses: docker/build-push-action@v6
+        with:
+          context: api
+          push: true
+          provenance: false
+          build-args: APP_VERSION=${{ steps.version.outputs.version }}
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_API_REPOSITORY || 'mfd-office-api' }}:${{ steps.version.outputs.version }}
+            ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_API_REPOSITORY || 'mfd-office-api' }}:sha-${{ steps.version.outputs.sha }}
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: web image
+        uses: docker/build-push-action@v6
+        with:
+          context: web
+          push: true
+          provenance: false
+          build-args: |
+            APP_VERSION=${{ steps.version.outputs.version }}
+            API_ORIGIN=http://api:8000
+            EMBED_FRAME_ANCESTORS=${{ vars.WEB_EMBED_FRAME_ANCESTORS || 'https:' }}
+            CSP_REPORT_URI=${{ vars.WEB_CSP_REPORT_URI }}
+            CSP_CONNECT_EXTRA=${{ vars.WEB_CSP_CONNECT_EXTRA }}
+            NEXT_PUBLIC_SITE_URL=${{ vars.WEB_SITE_URL }}
+            NEXT_PUBLIC_SENTRY_DSN=${{ vars.WEB_SENTRY_DSN }}
+            NEXT_PUBLIC_SENTRY_ENVIRONMENT=${{ vars.WEB_SENTRY_ENVIRONMENT || 'production' }}
+            NEXT_PUBLIC_SENTRY_RELEASE=${{ steps.version.outputs.version }}
+            NEXT_PUBLIC_SENTRY_TRACES_SAMPLE_RATE=${{ vars.WEB_SENTRY_TRACES_SAMPLE_RATE || '0' }}
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_WEB_REPOSITORY || 'mfd-office-web' }}:${{ steps.version.outputs.version }}
+            ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_WEB_REPOSITORY || 'mfd-office-web' }}:sha-${{ steps.version.outputs.sha }}
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web
+
+      - name: backup image
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/backup
+          push: true
+          provenance: false
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_BACKUP_REPOSITORY || 'mfd-office-backup' }}:${{ steps.version.outputs.version }}
+          cache-from: type=gha,scope=backup
+          cache-to: type=gha,mode=max,scope=backup
+
+      - name: next steps
+        run: |
+          {
+            echo "### Images pushed: ${{ steps.version.outputs.version }}"
+            echo ""
+            echo "Roll out in this order (deploy/README.md, Deploy):"
+            echo "1. migrate: run the API image with the command \`migrate\` and wait for exit 0"
+            echo "2. API and worker on the new API image"
+            echo "3. web on the new web image"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -4,15 +4,16 @@ const inr2Fmt = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maxim
 type N = number | null | undefined;
 
 /** ₹12,34,567 */
-export const inr = (n: N) => (n == null ? "–" : `₹${inrFmt.format(n)}`);
+export const inr = (n: N) => (n == null ? "–" : `${n < -0.5 ? "-" : ""}₹${inrFmt.format(Math.abs(n))}`);
 /** ₹12,34,567.89 */
-export const inr2 = (n: N) => (n == null ? "–" : `₹${inr2Fmt.format(n)}`);
+export const inr2 = (n: N) => (n == null ? "–" : `${n < 0 ? "-" : ""}₹${inr2Fmt.format(Math.abs(n))}`);
 /** ₹1.23 Cr, ₹4.5 L, ₹12,345 */
 export function inrShort(n: N): string {
   if (n == null) return "–";
   const a = Math.abs(n);
-  if (a >= 1e7) return `₹${(n / 1e7).toFixed(2)} Cr`;
-  if (a >= 1e5) return `₹${(n / 1e5).toFixed(2)} L`;
+  const sign = n < 0 ? "-" : "";
+  if (a >= 1e7) return `${sign}₹${(a / 1e7).toFixed(2)} Cr`;
+  if (a >= 1e5) return `${sign}₹${(a / 1e5).toFixed(2)} L`;
   return inr(n);
 }
 export const num = (n: N, digits = 2) =>

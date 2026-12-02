@@ -1,0 +1,11 @@
+# ruff check . (CI). The default rule set (pyflakes and the serious pycodestyle errors).
+target-version = "py313"
+line-length = 120
+extend-exclude = [".venv", "var"]
+
+[lint.per-file-ignores]
+# Alembic's env.py imports the app after configuring logging; generated revisions are left as written
+"migrations/env.py" = ["E402"]
+"migrations/versions/*" = ["E501", "F401"]
+# the test configuration picks the database before importing the app
+"tests/conftest.py" = ["E402"]

@@ -1,28 +1,86 @@
 @import "tailwindcss";
 
+/* Dark mode follows <html data-theme="dark">, set before first paint by the script in layout.tsx. */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/* Values mirror src/lib/tokens.ts (shared with the mobile app). */
 :root {
-  /* The firm's own colour replaces --brand at sign-in (Settings → Branding). */
-  --brand: #0f766e;
-  --ink: #0f172a;
-  --muted: #64748b;
-  --line: #e2e8f0;
+  /* The firm's own colour replaces --brand-base at sign-in (Settings → Branding). */
+  --brand-base: #0f766e;
+  --brand: var(--brand-base);
+  --canvas: #f4f5f8;
   --surface: #ffffff;
-  --canvas: #f6f7f9;
+  --surface-2: #f8f9fb;
+  --line: #e6e8ee;
+  --ink: #0b1220;
+  --muted: #667085;
   --gain: #15803d;
-  --loss: #b91c1c;
+  --loss: #dc2626;
+  --shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 1px 3px rgb(16 24 40 / 0.05);
+  --shadow-pop: 0 12px 32px -8px rgb(16 24 40 / 0.18), 0 4px 8px -4px rgb(16 24 40 / 0.08);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  /* a firm's colour is usually dark; lift it so it still reads on a dark background */
+  --brand: color-mix(in oklab, var(--brand-base) 78%, white);
+  --canvas: #090d15;
+  --surface: #111725;
+  --surface-2: #161e2f;
+  --line: #222b3d;
+  --ink: #e8ebf1;
+  --muted: #8d97a9;
+  --gain: #34d399;
+  --loss: #f87171;
+  --shadow-card: 0 0 0 1px rgb(255 255 255 / 0.02);
+  --shadow-pop: 0 16px 40px -8px rgb(0 0 0 / 0.6);
+  color-scheme: dark;
 }
 
 @theme inline {
   --color-brand: var(--brand);
+  /* the firm's colour exactly as chosen, for large coloured areas under white text, in both themes */
+  --color-brand-deep: var(--brand-base);
   --color-ink: var(--ink);
   --color-muted: var(--muted);
   --color-line: var(--line);
   --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
   --color-canvas: var(--canvas);
   --color-gain: var(--gain);
   --color-loss: var(--loss);
+  --shadow-card: var(--shadow-card);
+  --shadow-pop: var(--shadow-pop);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
+  --animate-rise: rise 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+  --animate-shimmer: shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+html {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
 }
 
 body {
@@ -30,18 +88,101 @@ body {
   color: var(--ink);
   font-family: var(--font-geist-sans), system-ui, sans-serif;
   font-size: 14px;
+  font-feature-settings: "ss01", "cv11";
+}
+
+/* Phones: 16px inputs stop iOS from zooming the page on focus. */
+@media (max-width: 1023px) {
+  input,
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+}
+
+/* Grid and flex children may shrink below their content's width, so long names
+   wrap or truncate instead of pushing the page sideways on a phone. */
+main .grid > *,
+main .flex > :not(.shrink-0):not([class*="whitespace-nowrap"]) {
+  min-width: 0;
 }
 
 .num {
   font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+/* Children of a .stagger container rise in one after another. */
+.stagger > * {
+  animation: var(--animate-rise);
+}
+.stagger > *:nth-child(2) { animation-delay: 40ms; }
+.stagger > *:nth-child(3) { animation-delay: 80ms; }
+.stagger > *:nth-child(4) { animation-delay: 120ms; }
+.stagger > *:nth-child(5) { animation-delay: 160ms; }
+.stagger > *:nth-child(n + 6) { animation-delay: 200ms; }
+
+.skeleton {
+  background: linear-gradient(90deg, var(--surface-2) 25%, var(--line) 50%, var(--surface-2) 75%);
+  background-size: 200% 100%;
+  animation: var(--animate-shimmer);
+  border-radius: 10px;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+input[type="file"] {
+  max-width: 100%;
+  color: var(--muted);
+  font-size: 14px;
+}
+input[type="file"]::file-selector-button {
+  margin-right: 12px;
+  height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+::selection {
+  background: color-mix(in oklab, var(--brand) 25%, transparent);
+}
+
+:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--brand) 60%, transparent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
+    transition-duration: 1ms !important;
+  }
 }
 
 @media print {
   .no-print {
     display: none !important;
   }
-  body {
-    background: #fff;
+  :root,
+  [data-theme="dark"] {
+    --canvas: #fff;
+    --surface: #fff;
+    --ink: #000;
+    --line: #ddd;
   }
   main {
     padding: 0 !important;

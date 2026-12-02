@@ -2,16 +2,22 @@
 
   python -m app.seed            # refuses if a firm already exists
   python -m app.seed --reset    # wipes every firm first
+  python -m app.seed --offline  # no network: a short built-in scheme list and made-up NAV history
+                                # (tests and CI; SEED_OFFLINE=1 does the same)
 
 Scheme names and NAVs are real (AMFI, mfapi.in). People, folios, transactions,
 brokerage, articles and news are invented. If the NAV history cannot be fetched
-the seed draws a made-up history and says so.
+the seed draws a made-up history and says so. With --offline the scheme codes, ISINs
+and NAVs are placeholders too (codes from 990001, so they never meet real AMFI codes).
+
+It never runs with ENV=prod: the demo logins share one known password.
 """
 
 from __future__ import annotations
 
 import bisect
 import math
+import os
 import random
 import sys
 from datetime import UTC, date, datetime, timedelta
@@ -23,12 +29,16 @@ from sqlalchemy.dialects.postgresql import insert
 from .config import settings
 from .db import SessionLocal
 from .models import (
-    Amc, Arn, Article, BankAccount, Brokerage, Campaign, Client, Family, Firm, Folio, Goal, GoalMapping,
+    Arn, Article, BankAccount, Brokerage, Campaign, Client, Family, Firm, Folio, Goal, GoalMapping,
     Mandate, Message, MessageTemplate, NavHistory, News, Order, OtherAsset, RtaUpload, Scheme, Sip,
     Transaction, User,
 )
 from .security import hash_password
+from .services.billing.limits import remove_trial
+from .services.brokerage_recon import seed_demo_rates
+from .services.consent import accept_terms
 from .services.amfi import load_history, sync_schemes
+from .settings_guard import current_env
 
 rng = random.Random(7)
 TODAY = date.today()
@@ -106,7 +116,15 @@ def month_starts(start: date, end: date):
         y, m = (y + 1, 1) if m == 12 else (y, m + 1)
 
 
-def main(reset: bool) -> None:
+def refuse_in_prod() -> None:
+    env = current_env(settings)
+    if env == "prod":
+        sys.exit("Refusing to seed: ENV=prod. The demo firm, its invented people and its shared password "
+                 "are for development only. Use `python -m app.cli create-owner` on a production database.")
+
+
+def main(reset: bool, offline: bool = False) -> None:
+    refuse_in_prod()
     if not settings.seed_password:
         sys.exit("Set SEED_PASSWORD in api/.env first (see .env.example).")
     with SessionLocal() as db:
@@ -115,29 +133,42 @@ def main(reset: bool) -> None:
                 sys.exit("A firm already exists. Run with --reset to wipe and seed again.")
             for model in (Firm, Article, News):
                 db.execute(delete(model))
+            db.execute(delete(User).where(User.role == "owner"))
             db.commit()
 
-        print("Schemes from AMFI …")
-        try:
-            print(f"  {sync_schemes(db)} schemes")
-        except Exception as exc:  # noqa: BLE001
-            if not db.scalar(select(Scheme.id).limit(1)):
-                sys.exit(f"Could not reach AMFI and no schemes are loaded yet: {exc}")
-            print(f"  AMFI not reachable ({exc}); keeping the schemes already loaded")
+        if offline:
+            print(f"Schemes from the built-in list (offline) … {sync_schemes(db, offline_nav_all())} schemes")
+        else:
+            print("Schemes from AMFI …")
+            try:
+                print(f"  {sync_schemes(db)} schemes")
+            except Exception as exc:  # noqa: BLE001
+                if not db.scalar(select(Scheme.id).limit(1)):
+                    sys.exit(f"Could not reach AMFI and no schemes are loaded yet: {exc}")
+                print(f"  AMFI not reachable ({exc}); keeping the schemes already loaded")
 
         schemes = pick_schemes(db)
         since = TODAY - timedelta(days=365 * 7)
         navs: dict[int, Navs] = {}
-        print(f"NAV history for {len(schemes)} schemes …")
         failed = []
-        for s in schemes:
-            try:
-                rows = load_history(db, s, since)
-                if len(rows) < 200:
-                    raise ValueError("too little history")
+        if offline:
+            print(f"Made-up NAV history for {len(schemes)} schemes (offline) …")
+            for s in schemes:
+                rows = made_up_history(s, since)
+                db.execute(insert(NavHistory).values(
+                    [{"scheme_id": s.id, "date": d, "nav": n} for d, n in rows]).on_conflict_do_nothing())
                 navs[s.id] = Navs(rows)
-            except Exception as exc:  # noqa: BLE001
-                failed.append((s, exc))
+            db.commit()
+        else:
+            print(f"NAV history for {len(schemes)} schemes …")
+            for s in schemes:
+                try:
+                    rows = load_history(db, s, since)
+                    if len(rows) < 200:
+                        raise ValueError("too little history")
+                    navs[s.id] = Navs(rows)
+                except Exception as exc:  # noqa: BLE001
+                    failed.append((s, exc))
         # A few misses: leave those schemes out. Most missing (no network): fall back to made-up history.
         need_debt = not any(s.category == "Debt" for s in schemes if s.id in navs)
         for s, exc in failed:
@@ -154,10 +185,11 @@ def main(reset: bool) -> None:
         liquid = [s for s in schemes if s.category == "Debt"]
         growth = [s for s in schemes if s.category != "Debt"]
 
-        firm = Firm(name="Demo Wealth Partners", tagline="Your family's money, looked after",
+        firm = Firm(name="Demo Wealth Partners", slug="demo-wealth", tagline="Your family's money, looked after",
                     contact_email="hello@demo.test", phone="+91 00000 00000", address="Demo address, Mumbai")
         db.add(firm)
         db.flush()
+        remove_trial(db, firm.id)  # the demo firm stays unbilled: full access, no plan limits
         arns = [Arn(firm_id=firm.id, code="ARN-000001", holder_name="Demo Wealth Partners", euin="E000001",
                     valid_till=TODAY + timedelta(days=700), is_primary=True),
                 Arn(firm_id=firm.id, code="ARN-000002", holder_name="Demo Family Office LLP", euin="E000002",
@@ -165,7 +197,10 @@ def main(reset: bool) -> None:
         db.add_all(arns)
         db.flush()
         pw = hash_password(settings.seed_password)
-        db.add(User(firm_id=firm.id, email=settings.seed_partner_email, name="Demo Partner", password_hash=pw, role="partner"))
+        db.add(User(firm_id=None, email=settings.seed_owner_email, name="Platform Owner", password_hash=pw, role="owner"))
+        demo_partner = User(firm_id=firm.id, email=settings.seed_partner_email, name="Demo Partner", password_hash=pw,
+                            role="partner")
+        db.add(demo_partner)
 
         txns: list[dict] = []
         ref = iter(range(1, 10**9))
@@ -226,7 +261,6 @@ def main(reset: bool) -> None:
                         db.flush()
                         folio_by_amc[s.amc_id] = folio
                     holdings.append((c, folio, s))
-                    nv = navs[s.id]
 
                     def add(d, kind, amount=None, units=None, s=s, folio=folio, source="rta"):
                         hit = navs[s.id].on(d)
@@ -264,11 +298,27 @@ def main(reset: bool) -> None:
                         add(months_ago(rng.randint(1, 16), rng.randint(1, 28)), "redemption",
                             units=(held * D(str(rng.choice([0.2, 0.35, 0.5])))).quantize(D("0.0001")))
 
+                # funds the investor holds outside the firm (direct or on an app), added by them
+                if mi == 0 or rng.random() < 0.3:
+                    for s, platform in zip(rng.sample(growth, 2), rng.sample(["Groww", "Zerodha Coin", "Direct with fund house", "Kuvera"], 2)):
+                        ext = Folio(client_id=c.id, amc_id=s.amc_id, folio_no=f"EXT{rng.randint(10**6, 10**7)}",
+                                    held_via="external", platform=platform)
+                        db.add(ext)
+                        db.flush()
+                        for _ in range(rng.randint(1, 3)):
+                            hit = navs[s.id].on(months_ago(rng.randint(3, 48), rng.randint(1, 28)))
+                            if hit:
+                                amount = D(rng.choice([10000, 25000, 50000, 100000]))
+                                txns.append(dict(firm_id=firm.id, client_id=c.id, folio_id=ext.id, scheme_id=s.id, date=hit[0],
+                                                 type="purchase", amount=amount, units=(amount / hit[1]).quantize(D("0.0001")),
+                                                 nav=hit[1], source="manual", rta_ref=f"SEED{next(ref):08d}"))
                 if mi == 0:
                     db.add_all([
-                        OtherAsset(client_id=c.id, kind="asset", category="Fixed deposit", name=f"{bank_name} FD",
+                        OtherAsset(client_id=c.id, kind="asset", category="Stocks", name="Demat holdings", platform="Zerodha",
+                                   value=D(rng.choice([150000, 400000, 900000])), as_on=TODAY),
+                        OtherAsset(client_id=c.id, kind="asset", category="Fixed deposit", name=f"{bank_name} FD", platform=bank_name,
                                    value=D(rng.choice([200000, 500000, 1000000])), as_on=TODAY),
-                        OtherAsset(client_id=c.id, kind="asset", category="PPF / EPF", name="PPF account",
+                        OtherAsset(client_id=c.id, kind="asset", category="PPF / EPF", name="PPF account", platform="State Bank of India",
                                    value=D(rng.choice([300000, 800000, 1500000])), as_on=TODAY),
                         OtherAsset(client_id=c.id, kind="asset", category="Property", name="Residential flat",
                                    value=D(rng.choice([6000000, 9000000, 15000000])), as_on=TODAY),
@@ -293,8 +343,11 @@ def main(reset: bool) -> None:
         print(f"{len(clients)} clients, {len(txns)} transactions")
 
         # trail brokerage: month-end AUM x 0.8% a year (0.1% for debt)
+        external_folios = set(db.scalars(select(Folio.id).where(Folio.held_via == "external")))
         by_holding: dict[tuple[int, int, int], list[dict]] = {}
         for t in txns:
+            if t["folio_id"] in external_folios:
+                continue
             by_holding.setdefault((t["client_id"], t["folio_id"], t["scheme_id"]), []).append(t)
         scheme_by_id = {s.id: s for s in schemes}
         arn_of = {c.id: c.arn_id for c in clients}
@@ -382,9 +435,9 @@ def main(reset: bool) -> None:
             db.add(Message(firm_id=firm.id, campaign_id=campaign.id, client_id=c.id, kind="campaign", to_address=c.email,
                            subject=campaign.subject, status=status, sent_at=campaign.sent_at,
                            error="Mailbox not found" if status == "bounced" else None))
-        for n, (title, summary) in enumerate(NEWS):
-            db.add(News(title=title, summary=summary, source="Sample item", category="insight" if n % 3 == 2 else "market",
-                        published_at=datetime.now(UTC) - timedelta(days=n)))
+        db.flush()
+        seed_demo_rates(db, firm.id)  # invented trail rates, so Expected and received has something to compare
+        accept_terms(db, None, firm, demo_partner, channel="seed", send=False)  # demo logins skip the Terms screen
         db.commit()
         print("Done. Logins are SEED_PARTNER_EMAIL / SEED_CLIENT_EMAIL with SEED_PASSWORD from api/.env")
 
@@ -408,14 +461,84 @@ ARTICLES = [
     ("Service", "How to read your portfolio statement", "A short guide to cost, current value, absolute return and XIRR on the statement we send you."),
     ("Service", "Keeping your KYC and nominee up to date", "Outdated KYC or a missing nominee can delay transactions and claims. Checking takes a few minutes."),
 ]
-NEWS = [
-    ("Sample: SIP inflows stay steady through the quarter", "Placeholder headline. Connect a news feed in Settings to replace sample items."),
-    ("Sample: Debt funds see interest as rate cycle turns", "Placeholder headline for the market news list."),
-    ("Sample: Why rolling returns tell you more than point-to-point", "Placeholder insight for the Insights list."),
-    ("Sample: Mid and small caps: a note on valuations", "Placeholder headline for the market news list."),
-    ("Sample: New fund offers this month", "Placeholder headline for the market news list."),
-    ("Sample: Reviewing portfolios before the financial year ends", "Placeholder insight for the Insights list."),
+
+# --offline: the schemes the demo picks (and a few it does not, so some schemes have no history),
+# in AMFI's 6-column NAVAll layout. Names follow the real schemes; codes, ISINs and NAVs are placeholders.
+OFFLINE_SCHEMES = [
+    # (fund house, scheme, AMFI section, placeholder NAV of the Regular Growth plan)
+    ("PPFAS Mutual Fund", "Parag Parikh Flexi Cap Fund", "Equity Scheme - Flexi Cap Fund", 82.4),
+    ("HDFC Mutual Fund", "HDFC Flexi Cap Fund", "Equity Scheme - Flexi Cap Fund", 1890.2),
+    ("SBI Mutual Fund", "SBI Large Cap Fund", "Equity Scheme - Large Cap Fund", 88.7),
+    ("Nippon India Mutual Fund", "Nippon India Small Cap Fund", "Equity Scheme - Small Cap Fund", 162.3),
+    ("Kotak Mahindra Mutual Fund", "Kotak Midcap Fund", "Equity Scheme - Mid Cap Fund", 128.9),
+    ("ICICI Prudential Mutual Fund", "ICICI Prudential Large Cap Fund", "Equity Scheme - Large Cap Fund", 108.1),
+    ("Mirae Asset Mutual Fund", "Mirae Asset Large Cap Fund", "Equity Scheme - Large Cap Fund", 109.6),
+    ("Axis Mutual Fund", "Axis Midcap Fund", "Equity Scheme - Mid Cap Fund", 112.5),
+    ("HDFC Mutual Fund", "HDFC Mid Cap Fund", "Equity Scheme - Mid Cap Fund", 191.7),
+    ("UTI Mutual Fund", "UTI Nifty 50 Index Fund", "Other Scheme - Index Funds", 165.2),
+    ("SBI Mutual Fund", "SBI Small Cap Fund", "Equity Scheme - Small Cap Fund", 171.4),
+    ("DSP Mutual Fund", "DSP Midcap Fund", "Equity Scheme - Mid Cap Fund", 139.8),
+    ("Axis Mutual Fund", "Axis ELSS Tax Saver Fund", "Equity Scheme - ELSS", 96.3),
+    ("Mirae Asset Mutual Fund", "Mirae Asset ELSS Tax Saver Fund", "Equity Scheme - ELSS", 47.9),
+    ("DSP Mutual Fund", "DSP ELSS Tax Saver Fund", "Equity Scheme - ELSS", 138.2),
+    ("HDFC Mutual Fund", "HDFC Balanced Advantage Fund", "Hybrid Scheme - Dynamic Asset Allocation or Balanced Advantage", 503.6),
+    ("ICICI Prudential Mutual Fund", "ICICI Prudential Equity & Debt Fund", "Hybrid Scheme - Aggressive Hybrid Fund", 382.1),
+    ("SBI Mutual Fund", "SBI Equity Hybrid Fund", "Hybrid Scheme - Aggressive Hybrid Fund", 291.5),
+    ("HDFC Mutual Fund", "HDFC Liquid Fund", "Debt Scheme - Liquid Fund", 5012.4),
+    ("ICICI Prudential Mutual Fund", "ICICI Prudential Corporate Bond Fund", "Debt Scheme - Corporate Bond Fund", 29.4),
+    ("SBI Mutual Fund", "SBI Gilt Fund", "Debt Scheme - Gilt Fund", 64.8),
+    ("Kotak Mahindra Mutual Fund", "Kotak Low Duration Fund", "Debt Scheme - Low Duration Fund", 3301.7),
+    ("Aditya Birla Sun Life Mutual Fund", "Aditya Birla Sun Life Savings Fund", "Debt Scheme - Ultra Short Duration Fund", 528.6),
+    ("Franklin Templeton Mutual Fund", "Franklin India Flexi Cap Fund", "Equity Scheme - Flexi Cap Fund", 1602.9),
+    # not picked by the demo: no history, no holdings
+    ("Axis Mutual Fund", "Axis Liquid Fund", "Debt Scheme - Liquid Fund", 2875.3),
+    ("SBI Mutual Fund", "SBI Liquid Fund", "Debt Scheme - Liquid Fund", 4021.6),
+    ("Kotak Mahindra Mutual Fund", "Kotak Liquid Fund", "Debt Scheme - Liquid Fund", 5133.8),
+    ("Nippon India Mutual Fund", "Nippon India Liquid Fund", "Debt Scheme - Liquid Fund", 6280.2),
+    ("UTI Mutual Fund", "UTI Liquid Fund", "Debt Scheme - Liquid Fund", 4290.5),
+    ("Tata Mutual Fund", "Tata Liquid Fund", "Debt Scheme - Liquid Fund", 4012.9),
+    ("Mirae Asset Mutual Fund", "Mirae Asset Liquid Fund", "Debt Scheme - Liquid Fund", 2730.4),
+    ("DSP Mutual Fund", "DSP Liquidity Fund", "Debt Scheme - Liquid Fund", 3654.1),
+    ("Tata Mutual Fund", "Tata Digital India Fund", "Equity Scheme - Sectoral/ Thematic", 48.3),
+    ("Kotak Mahindra Mutual Fund", "Kotak Gilt Fund", "Debt Scheme - Gilt Fund", 98.2),
 ]
+OFFLINE_FIRST_CODE = 990001
+# AMFI lists over 10,000 schemes; the offline list adds closed-ended placeholders (no ISIN, no
+# history) so lists, search and paging are tested at that size. Open-only views never show them.
+OFFLINE_FILLER = 10_500
+OFFLINE_FILLER_FIRST_CODE = 1_000_001
+
+
+def offline_nav_all(as_on: date | None = None, filler: int = OFFLINE_FILLER) -> str:
+    """OFFLINE_SCHEMES as a NAVAll.txt text (Regular Growth, Direct Growth and Regular IDCW plans),
+    then `filler` closed-ended placeholder schemes."""
+    as_on = as_on or TODAY
+    while as_on.weekday() >= 5:
+        as_on -= timedelta(days=1)
+    stamp = as_on.strftime("%d-%b-%Y")
+    lines = ["Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Net Asset Value;Date"]
+    code = OFFLINE_FIRST_CODE
+    by_section: dict[str, list[tuple[str, str, float]]] = {}
+    for amc, name, section, nav in OFFLINE_SCHEMES:
+        by_section.setdefault(section, []).append((amc, name, nav))
+    for section, funds in by_section.items():
+        lines += ["", f"Open Ended Schemes({section})", ""]
+        for amc, name, nav in funds:
+            lines += [amc, ""]
+            plans = [("Regular Plan - Growth", nav, False), ("Direct Plan - Growth", nav * 1.08, False),
+                     ("Regular Plan - IDCW", nav * 0.62, True)]
+            for plan, value, idcw in plans:
+                isin = f"INF{code:09d}"
+                reinvest = f"INF{code + 500000:09d}" if idcw else "-"
+                lines.append(f"{code};{isin};{reinvest};{name} - {plan};{value:.4f};{stamp}")
+                code += 1
+            lines.append("")
+    lines += ["", "Close Ended Schemes(Income)", "", "Offline Placeholder Mutual Fund", ""]
+    for n in range(filler):
+        lines.append(f"{OFFLINE_FILLER_FIRST_CODE + n};-;-;Offline placeholder scheme {n + 1:05d} - Regular Plan - Growth;"
+                     f"{10 + n % 90}.0000;{stamp}")
+    return "\n".join(lines) + "\n"
+
 
 if __name__ == "__main__":
-    main("--reset" in sys.argv)
+    main("--reset" in sys.argv, offline="--offline" in sys.argv or os.environ.get("SEED_OFFLINE") == "1")

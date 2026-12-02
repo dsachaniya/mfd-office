@@ -1,0 +1,17 @@
+# Only what the image needs: pyproject.toml, uv.lock, alembic.ini, migrations/, app/ and the start files.
+.venv
+.env
+.env.*
+!.env.example
+var/
+tests/
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+htmlcov/
+*.log
+Dockerfile
+.dockerignore

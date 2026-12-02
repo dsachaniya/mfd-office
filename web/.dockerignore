@@ -1,0 +1,12 @@
+node_modules
+.next
+out
+build
+coverage
+.env*
+*.tsbuildinfo
+next-env.d.ts
+npm-debug.log*
+.DS_Store
+Dockerfile
+.dockerignore

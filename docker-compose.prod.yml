@@ -1,0 +1,162 @@
+# Production on one host (an EC2 instance in ap-south-1, or a laptop for a rehearsal).
+# deploy/README.md is the runbook; deploy/env.prod.example lists the settings.
+#
+#   cp deploy/env.prod.example deploy/.env.prod     # then fill it in
+#   docker compose -f docker-compose.prod.yml up -d --build
+#   docker compose -f docker-compose.prod.yml run --rm api cli create-owner --email you@example.in
+#
+# Order on every deploy: `migrate` runs and exits, then api and worker start, then web, then Caddy.
+# Postgres: use managed RDS (DATABASE_URL). The `db` service is only for self-hosting:
+#   docker compose -f docker-compose.prod.yml --profile selfhost up -d
+# Nightly backup (cron on the host; see deploy/README.md):
+#   docker compose -f docker-compose.prod.yml --profile backup run --rm backup
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-api: &api
+  image: ${API_IMAGE:-mfd-office-api:local}
+  build:
+    context: ./api
+    args:
+      APP_VERSION: ${APP_VERSION:-dev}
+  env_file:
+    - path: ${ENV_FILE:-deploy/.env.prod}
+      required: true
+  volumes:
+    - files:/data
+  logging: *logging
+
+services:
+  migrate:
+    <<: *api
+    command: ["migrate"]
+    restart: "no"
+    healthcheck:
+      disable: true
+    depends_on:
+      db:
+        condition: service_healthy
+        required: false
+
+  api:
+    <<: *api
+    command: ["api"]
+    restart: unless-stopped
+    environment:
+      # only Caddy can reach this container, so its X-Forwarded-* headers are trusted
+      FORWARDED_ALLOW_IPS: "*"
+    expose:
+      - "8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *api
+    command: ["worker"]
+    restart: unless-stopped  # exit code 75 (a stuck job) asks for exactly this
+    stop_grace_period: 150s  # JOBS_GRACE_SECONDS plus time to hand jobs back
+    healthcheck:
+      disable: true
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    image: ${WEB_IMAGE:-mfd-office-web:local}
+    build:
+      context: ./web
+      # NEXT_PUBLIC_* are inlined into the browser bundle at build time (web/Dockerfile); they come
+      # from the shell or this folder's .env, like SITE_ADDRESS, not from ENV_FILE.
+      args:
+        API_ORIGIN: http://api:8000
+        APP_VERSION: ${APP_VERSION:-dev}
+        NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-https://${SITE_ADDRESS:-localhost}}
+        NEXT_PUBLIC_SENTRY_DSN: ${NEXT_PUBLIC_SENTRY_DSN:-}
+        NEXT_PUBLIC_SENTRY_ENVIRONMENT: ${NEXT_PUBLIC_SENTRY_ENVIRONMENT:-production}
+        NEXT_PUBLIC_SENTRY_RELEASE: ${APP_VERSION:-dev}
+        NEXT_PUBLIC_SENTRY_TRACES_SAMPLE_RATE: ${NEXT_PUBLIC_SENTRY_TRACES_SAMPLE_RATE:-0}
+        EMBED_FRAME_ANCESTORS: ${EMBED_FRAME_ANCESTORS:-https:}
+        CSP_REPORT_URI: ${CSP_REPORT_URI:-}
+        CSP_CONNECT_EXTRA: ${CSP_CONNECT_EXTRA:-}
+    # Read by the running server, not only by the build: white-label hosts, /p/<slug> branding and the
+    # manifest ask the API for the firm (web/src/tenant.ts). Without API_ORIGIN those lookups go to
+    # localhost inside this container and every firm host falls back to the platform's pages.
+    # Only these two, never ENV_FILE: the web container has no use for the API's secrets.
+    environment:
+      API_ORIGIN: http://api:8000
+      PLATFORM_HOSTS: ${PLATFORM_HOSTS:-}
+    restart: unless-stopped
+    expose:
+      - "3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    logging: *logging
+
+  caddy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
+      SITE_TLS: ${SITE_TLS:-internal}
+      ACME_EMAIL: ${ACME_EMAIL:-ops@example.invalid}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    logging: *logging
+
+  db:
+    profiles: ["selfhost"]
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mfd}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_DB: ${POSTGRES_DB:-mfd_office}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    logging: *logging
+
+  backup:
+    profiles: ["backup"]
+    build:
+      context: ./deploy/backup
+    image: ${BACKUP_IMAGE:-mfd-office-backup:local}
+    env_file:
+      - path: ${ENV_FILE:-deploy/.env.prod}
+        required: true
+    volumes:
+      - ${BACKUP_LOCAL_DIR:-./deploy/backups}:/backups
+      - ${BACKUP_KEYS_DIR:-./deploy/backup/keys}:/keys:ro
+    command: ["backup.sh"]
+    depends_on:
+      db:
+        condition: service_healthy
+        required: false
+    logging: *logging
+
+volumes:
+  files:
+  caddy_data:
+  caddy_config:
+  pgdata:

@@ -3,10 +3,10 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
-import { useMe } from "@/lib/session";
+import { isOffice, useMe } from "@/lib/session";
 import { Select } from "./ui";
 
-export type ClientOption = { id: number; name: string; pan: string | null; bse_status: string; nse_status: string };
+export type ClientOption = { id: number; name: string; pan: string | null };
 export type SchemeOption = {
   id: number; amfi_code: number; name: string; amc: string; amc_id: number; category: string; sub_category: string | null;
   plan: string; option: string; nav: number | null; nav_date: string | null; is_elss: boolean;
@@ -17,7 +17,7 @@ export function useClientOptions() {
   return useQuery({
     queryKey: ["clients", "lookup"],
     queryFn: () => api.get<ClientOption[]>("/clients/lookup"),
-    enabled: !!me && me.role !== "client",
+    enabled: isOffice(me),
     staleTime: 60_000,
   });
 }

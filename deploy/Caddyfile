@@ -1,0 +1,78 @@
+# Caddy in front of the web and API containers (docker-compose.prod.yml).
+#
+#   SITE_ADDRESS   the main host name, e.g. app.example.in (comma-separate several).
+#                  "localhost" gets a certificate from Caddy's own local CA: HTTPS on a laptop.
+#   SITE_TLS       how SITE_ADDRESS gets its certificate: the ACME contact email (e.g. ops@example.in)
+#                  for Let's Encrypt in production, or "internal" for Caddy's local CA (the default,
+#                  so a forgotten setting shows as a browser warning, never as a silent fallback).
+#   ACME_EMAIL     contact for the on-demand certificates below (Let's Encrypt).
+#
+# Hosts Caddy has no certificate for (a firm's subdomain, later its own domain) get one on demand,
+# but only after the API says yes at /api/public/tls-allowed?domain=<host> (TLS_ALLOWED_HOSTS,
+# TLS_FIRM_DOMAIN); otherwise anyone could point a domain here and burn our CA rate limits.
+{
+	email {$ACME_EMAIL:ops@example.invalid}
+	on_demand_tls {
+		ask http://api:8000/api/public/tls-allowed
+	}
+	servers {
+		# HTTP/1.1, HTTP/2 and HTTP/3
+		protocols h1 h2 h3
+	}
+}
+
+(app) {
+	encode zstd gzip
+
+	# uploads are capped at 50 MiB by the API (app/integrations/filestore.py); 51 MiB leaves room for
+	# the multipart wrapping. A declared length over it is refused at once; a chunked body is cut off
+	# when it passes the limit.
+	@too_big `{http.request.header.Content-Length} != "" && int({http.request.header.Content-Length}) > 53477376`
+	respond @too_big "The upload is too large: the limit is 50 MB." 413 {
+		close
+	}
+	request_body {
+		max_size 51MiB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+		-X-Powered-By
+	}
+
+	# /api goes to the API directly; the API's /docs are off in production
+	handle /api/* {
+		reverse_proxy api:8000 {
+			header_up X-Request-Id {http.request.uuid}
+			transport http {
+				read_timeout 150s
+			}
+		}
+	}
+
+	handle {
+		reverse_proxy web:3000
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}
+
+{$SITE_ADDRESS:localhost} {
+	# its own certificate policy, so the on-demand catch-all below never applies to it
+	tls {$SITE_TLS:internal}
+	import app
+}
+
+# any other host: a certificate on demand, if the API allows it
+https:// {
+	tls {
+		on_demand
+	}
+	import app
+}
